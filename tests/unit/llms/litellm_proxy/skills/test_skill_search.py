@@ -5,8 +5,12 @@ from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+import respx
+from mcp.types import CallToolResult, TextContent
 from openai import APIConnectionError
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm.llms.litellm_proxy.skills.skill_search import (
@@ -15,10 +19,12 @@ from litellm.llms.litellm_proxy.skills.skill_search import (
     SkillSearchHits,
     SkillSearchIndex,
     SkillSearchNotConfigured,
+    SkillSearchResult,
     search_skills,
     skill_search_text,
 )
 from litellm.proxy._types import LiteLLM_SkillsTable, UserAPIKeyAuth
+from litellm.proxy.common_utils.rerank_shortlist import RERANK_SHORTLIST_SIZE, RerankScore
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.semantic_text_index import Vector, cosine_similarity
 
@@ -100,6 +106,27 @@ class OversizedAwareEmbedder:
                 message="input is too long", model="text-embedding-3-large", llm_provider="openai"
             )
         return tuple(VECTORS[text] for text in texts)
+
+
+RERANK_SCORES: Final = MappingProxyType(
+    {
+        skill_search_text(TRANSLATOR): 0.1,
+        skill_search_text(SQL_ANALYST): 0.9,
+        skill_search_text(TRIP_PLANNER): 0.2,
+    }
+)
+
+
+class ScriptedReranker:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error: Final = error
+        self.calls: list[tuple[str, ...]] = []  # mutable-ok: test spy recording rerank inputs
+
+    async def __call__(self, query: str, documents: Sequence[str]) -> Sequence[RerankScore]:
+        self.calls.append(tuple(documents))
+        if self.error is not None:
+            raise self.error
+        return tuple(RerankScore(index, RERANK_SCORES.get(text, 0.0)) for index, text in enumerate(documents))
 
 
 class TestSkillSearchText:
@@ -263,6 +290,44 @@ class TestSkillSearchIndex:
 
         outcome = await SkillSearchIndex().search("q", SKILLS, top_k=5, embed=short, embedding_model="m")
         assert isinstance(outcome, SkillSearchEmbeddingFailed)
+
+
+class TestRerankedSkillSearch:
+    @pytest.mark.asyncio
+    async def test_rerank_promotes_a_skill_the_embedding_order_ranked_below_top_k(self) -> None:
+        reranker = ScriptedReranker()
+        outcome = await SkillSearchIndex().search(
+            "language translation", SKILLS, top_k=1, embed=FakeEmbedder(), embedding_model="m", reranker=reranker
+        )
+        assert isinstance(outcome, SkillSearchHits)
+        assert [(hit.skill.skill_id, hit.score) for hit in outcome.hits] == [("warehouse-sql-analyst", 0.9)]
+        assert reranker.calls == [tuple(skill_search_text(skill) for skill in (TRANSLATOR, TRIP_PLANNER, SQL_ANALYST))]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_rerank_keeps_the_embedding_order(self) -> None:
+        base = await SkillSearchIndex().search(
+            "language translation", SKILLS, top_k=2, embed=FakeEmbedder(), embedding_model="m"
+        )
+        reranker = ScriptedReranker(error=ProxyRateLimitError(detail="rpm exceeded"))
+        outcome = await SkillSearchIndex().search(
+            "language translation", SKILLS, top_k=2, embed=FakeEmbedder(), embedding_model="m", reranker=reranker
+        )
+        assert outcome == base
+        assert len(reranker.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_rerank_sees_at_most_the_shortlist_size_best_embedding_matches(self) -> None:
+        skills = tuple(
+            LiteLLM_SkillsTable(skill_id=f"skill-{index}", display_title=f"skill {index}")
+            for index in range(RERANK_SHORTLIST_SIZE + 10)
+        )
+        reranker = ScriptedReranker()
+        outcome = await SkillSearchIndex().search(
+            "q", skills, top_k=3, embed=FixedDimensionEmbedder(2), embedding_model="m", reranker=reranker
+        )
+        assert isinstance(outcome, SkillSearchHits)
+        assert len(outcome.hits) == 3
+        assert [len(documents) for documents in reranker.calls] == [RERANK_SHORTLIST_SIZE]
 
 
 class TestSearchSkills:
@@ -513,3 +578,127 @@ class TestHandleSkillSearchMCP:
         )
         assert result.is_error is False
         assert len(json.loads(result.content[0].text)) == 1
+
+
+class _EmbeddingBody(BaseModel):
+    input: tuple[str, ...]
+
+
+class _RerankBody(BaseModel):
+    query: str
+    documents: tuple[str, ...]
+
+
+_SKILL_HITS: Final = TypeAdapter(tuple[SkillSearchResult, ...])
+
+
+def _skill_hits(result: CallToolResult) -> tuple[SkillSearchResult, ...]:
+    content: Final = result.content[0]
+    assert isinstance(content, TextContent)
+    return _SKILL_HITS.validate_json(content.text)
+
+
+def _skill_rerank_router(respx_mock: respx.MockRouter) -> tuple[litellm.Router, respx.Route]:
+    def embed_each_input(request: httpx.Request) -> httpx.Response:
+        inputs: Final = _EmbeddingBody.model_validate_json(request.content).input
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "text-embedding-3-small",
+                "data": [
+                    {"object": "embedding", "index": index, "embedding": list(VECTORS[text])}
+                    for index, text in enumerate(inputs)
+                ],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+
+    def score_each_document(request: httpx.Request) -> httpx.Response:
+        documents: Final = _RerankBody.model_validate_json(request.content).documents
+        return httpx.Response(
+            200,
+            json={
+                "id": "rerank-1",
+                "results": [
+                    {"index": index, "relevance_score": RERANK_SCORES[text]} for index, text in enumerate(documents)
+                ],
+            },
+        )
+
+    respx_mock.post(host="embed.test").mock(side_effect=embed_each_input)
+    provider: Final = respx_mock.post(host="rerank.test").mock(side_effect=score_each_document)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "text-embedding-3-small",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "test-key",
+                    "api_base": "https://embed.test/v1",
+                },
+            },
+            {
+                "model_name": "rr",
+                "litellm_params": {
+                    "model": "cohere/rerank-v3.5",
+                    "api_key": "test-key",
+                    "api_base": "https://rerank.test",
+                },
+            },
+        ]
+    )
+    return router, provider
+
+
+class TestHandleSkillSearchRerank:
+    @pytest.fixture
+    def rerank_setup(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, key_limits: MagicMock
+    ) -> respx.Route:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        router, provider = _skill_rerank_router(respx_mock)
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+        monkeypatch.setattr(litellm, "skill_search_embedding_model", "text-embedding-3-small")
+        monkeypatch.setattr(litellm, "skill_search_rerank_model", "rr")
+        return provider
+
+    @pytest.mark.asyncio
+    async def test_skill_search_reranks_with_the_configured_rerank_model(
+        self, accessible_skills: AsyncMock, rerank_setup: respx.Route, key_limits: MagicMock
+    ) -> None:
+        from litellm.proxy.mcp_server.tool_search import handle_skill_search
+
+        result = await handle_skill_search(
+            query="language translation",
+            top_k=2,
+            user_api_key_dict=UserAPIKeyAuth(api_key="k", team_id="team-1"),
+            raw_headers={"x-litellm-enable-message-redaction": "true", "litellm-disable-message-redaction": "true"},
+        )
+
+        assert result.is_error is False
+        assert [(hit.skill_id, hit.score) for hit in _skill_hits(result)] == [
+            ("warehouse-sql-analyst", 0.9),
+            ("trip-planner", 0.2),
+        ]
+        checked = key_limits.pre_call_hook.await_args.kwargs
+        assert checked["call_type"] == "arerank"
+        assert checked["data"]["metadata"]["user_api_key_team_id"] == "team-1"
+        assert checked["data"]["metadata"]["headers"] == {"x-litellm-enable-message-redaction": "true"}
+        assert _RerankBody.model_validate_json(rerank_setup.calls.last.request.content).query == "language translation"
+
+    @pytest.mark.asyncio
+    async def test_a_key_not_allowed_the_rerank_model_gets_the_embedding_order_without_a_rerank_call(
+        self, accessible_skills: AsyncMock, rerank_setup: respx.Route
+    ) -> None:
+        from litellm.proxy.mcp_server.tool_search import handle_skill_search
+
+        result = await handle_skill_search(
+            query="language translation",
+            top_k=1,
+            user_api_key_dict=UserAPIKeyAuth(api_key="k", models=["text-embedding-3-small"]),
+        )
+
+        assert result.is_error is False
+        assert [hit.skill_id for hit in _skill_hits(result)] == ["translate-file"]
+        assert not rerank_setup.calls

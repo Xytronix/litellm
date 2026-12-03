@@ -701,6 +701,7 @@ async def _dispatch_virtual_mcp_tool(
             query=str(args.get("query", "")),
             top_k=coerce_top_k(args.get("top_k", DEFAULT_SKILL_SEARCH_TOP_K), default=DEFAULT_SKILL_SEARCH_TOP_K),
             user_api_key_dict=user_api_key_auth,
+            raw_headers=raw_headers,
         )
     tool_request: Final = TypeAdapter(CallToolRequestParams).validate_python(
         {"name": args.get("tool_name", ""), "arguments": args.get("arguments") or {}}

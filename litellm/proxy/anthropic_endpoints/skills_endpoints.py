@@ -2,6 +2,7 @@
 Anthropic Skills API endpoints - /v1/skills
 """
 
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Annotated, Final
 
@@ -46,7 +47,11 @@ def _skill_search_error(status_code: int, error: str, message: str) -> HTTPExcep
 
 
 async def _search_skills(
-    custom_llm_provider: str | None, query: str, top_k: int, user_api_key_dict: UserAPIKeyAuth
+    custom_llm_provider: str | None,
+    query: str,
+    top_k: int,
+    user_api_key_dict: UserAPIKeyAuth,
+    request_headers: Mapping[str, str],
 ) -> ListSkillsResponse:
     from litellm.llms.litellm_proxy.skills.transformation import (
         LiteLLMSkillsTransformationHandler,
@@ -62,6 +67,8 @@ async def _search_skills(
         index=global_skill_search_index,
         user_api_key_dict=user_api_key_dict,
         proxy_logging_obj=proxy_logging_obj,
+        rerank_model=litellm.skill_search_rerank_model,
+        request_headers=request_headers,
     )
     to_response: Final = LiteLLMSkillsTransformationHandler().db_skill_to_response
     match outcome:
@@ -240,7 +247,11 @@ async def list_skills(
     """
     if query is not None:
         return await _search_skills(
-            custom_llm_provider=custom_llm_provider, query=query, top_k=top_k, user_api_key_dict=user_api_key_dict
+            custom_llm_provider=custom_llm_provider,
+            query=query,
+            top_k=top_k,
+            user_api_key_dict=user_api_key_dict,
+            request_headers=request.headers,
         )
 
     from litellm.proxy.proxy_server import (

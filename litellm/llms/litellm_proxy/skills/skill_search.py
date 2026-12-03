@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, TypeAlias
 
 from pydantic import ConfigDict
 
+from litellm._logging import verbose_proxy_logger
 from litellm.llms.litellm_proxy.skills.constants import MAX_SKILLS_PER_SEARCH
 from litellm.llms.litellm_proxy.skills.handler import LiteLLMSkillsHandler
+from litellm.proxy.common_utils.rerank_shortlist import (
+    RERANK_SHORTLIST_SIZE,
+    Reranker,
+    RerankFailed,
+    caller_model_gate,
+    proxy_rerank_route,
+    rerank_order,
+    router_reranker,
+)
 from litellm.proxy.common_utils.semantic_text_index import (
     Embedder,
     EmbeddingFailed,
@@ -101,7 +111,9 @@ class SkillSearchIndex:
         top_k: int,
         embed: Embedder,
         embedding_model: str,
+        reranker: Reranker | None = None,
     ) -> SkillSearchHits | SkillSearchEmbeddingFailed:
+        """With a reranker, it re-orders the best embedding matches and keeps the embedding order if it fails."""
         texts: Final = tuple(skill_search_text(skill) for skill in skills)
         scores: Final = await self._index.scores(query, texts, embed, embedding_model)
         if isinstance(scores, EmbeddingFailed):
@@ -115,7 +127,20 @@ class SkillSearchIndex:
             key=lambda hit: hit.score,
             reverse=True,
         )
-        return SkillSearchHits(hits=tuple(ranked[:top_k]))
+        return SkillSearchHits(hits=await _reranked(query, tuple(ranked), top_k, reranker))
+
+
+async def _reranked(
+    query: str, ranked: tuple[SkillSearchHit, ...], top_k: int, reranker: Reranker | None
+) -> tuple[SkillSearchHit, ...]:
+    candidates: Final = ranked[: max(top_k, RERANK_SHORTLIST_SIZE)]
+    if reranker is None or len(candidates) < 2:
+        return ranked[:top_k]
+    order: Final = await rerank_order(query, tuple(skill_search_text(hit.skill) for hit in candidates), reranker)
+    if isinstance(order, RerankFailed):
+        verbose_proxy_logger.warning("skill_search kept the embedding order: %s", order.reason)
+        return ranked[:top_k]
+    return tuple(SkillSearchHit(skill=candidates[scored.index].skill, score=scored.score) for scored in order[:top_k])
 
 
 global_skill_search_index: Final = SkillSearchIndex()
@@ -130,7 +155,10 @@ async def search_skills(
     index: SkillSearchIndex,
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    rerank_model: str | None = None,
+    request_headers: Mapping[str, str] | None = None,
 ) -> SkillSearchOutcome:
+    """A set rerank_model re-orders the best embedding matches, gated by the caller's access to that model."""
     if embedding_model is None or not embedding_model.strip():
         return SkillSearchNotConfigured(
             reason="skill search needs litellm_settings.skill_search_embedding_model set to an embedding model from model_list"
@@ -138,7 +166,19 @@ async def search_skills(
     if router is None:
         return SkillSearchNotConfigured(reason="skill search needs a model_list so the embedding model can be called")
     embed: Final = router_embedder(router, embedding_model, user_api_key_dict, proxy_logging_obj)
-    return await index.search(query, skills, top_k, embed, embedding_model)
+    reranker: Final = (
+        router_reranker(
+            proxy_rerank_route(router, user_api_key_dict),
+            caller_model_gate(router, user_api_key_dict),
+            rerank_model,
+            user_api_key_dict,
+            proxy_logging_obj,
+            request_headers or {},
+        )
+        if rerank_model is not None and rerank_model.strip()
+        else None
+    )
+    return await index.search(query, skills, top_k, embed, embedding_model, reranker)
 
 
 async def search_hosted_skills(
@@ -150,6 +190,8 @@ async def search_hosted_skills(
     index: SkillSearchIndex,
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    rerank_model: str | None = None,
+    request_headers: Mapping[str, str] | None = None,
 ) -> HostedSkillSearchOutcome:
     """GET /v1/skills?query= for the skills LiteLLM hosts itself: only ``litellm_proxy`` has a registry to rank."""
     if custom_llm_provider != LlmProviders.LITELLM_PROXY.value:
@@ -164,4 +206,6 @@ async def search_hosted_skills(
         index=index,
         user_api_key_dict=user_api_key_dict,
         proxy_logging_obj=proxy_logging_obj,
+        rerank_model=rerank_model,
+        request_headers=request_headers,
     )

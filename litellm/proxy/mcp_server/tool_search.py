@@ -593,7 +593,9 @@ async def handle_agent_search(query: str, top_k: int, user_api_key_dict: UserAPI
             assert_never(outcome)
 
 
-async def handle_skill_search(query: str, top_k: int, user_api_key_dict: UserAPIKeyAuth) -> CallToolResult:
+async def handle_skill_search(
+    query: str, top_k: int, user_api_key_dict: UserAPIKeyAuth, raw_headers: Mapping[str, str] | None = None
+) -> CallToolResult:
     from litellm.llms.litellm_proxy.skills.handler import LiteLLMSkillsHandler
     from litellm.llms.litellm_proxy.skills.skill_search import (
         MAX_SKILL_SEARCH_TOP_K,
@@ -615,6 +617,8 @@ async def handle_skill_search(query: str, top_k: int, user_api_key_dict: UserAPI
         index=global_skill_search_index,
         user_api_key_dict=user_api_key_dict,
         proxy_logging_obj=proxy_logging_obj,
+        rerank_model=litellm.skill_search_rerank_model,
+        request_headers=raw_headers,
     )
     match outcome:
         case SkillSearchHits(hits):

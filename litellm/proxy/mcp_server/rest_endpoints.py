@@ -380,6 +380,7 @@ if MCP_AVAILABLE:
                     tool_arguments.get("top_k", DEFAULT_SKILL_SEARCH_TOP_K), default=DEFAULT_SKILL_SEARCH_TOP_K
                 ),
                 user_api_key_dict=user_api_key_dict,
+                raw_headers=request.headers,
             )
         rest_client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
         (
